@@ -64,7 +64,6 @@ import com.android.server.ethernet.EthernetTracker.TrackingReason;
 import java.io.FileDescriptor;
 import java.net.InetAddress;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
@@ -288,25 +287,6 @@ public class EthernetNetworkFactory {
         if (state.mNetworkAgent != null) {
             state.mNetworkAgent.sendLinkPropertiesImpl(state.mLinkProperties);
         }
-    }
-
-    /**
-     * Returns the DNS servers currently programmed on the network of the given interface, or
-     * an empty list if the interface is not tracked.
-     */
-    @NonNull
-    List<String> getDnsServers(@NonNull final String iface) {
-        final NetworkInterfaceState state = mTrackingInterfaces.get(iface);
-        if (state == null || state.mLinkProperties == null) return Collections.emptyList();
-        final List<InetAddress> dnses = state.mLinkProperties.getDnsServers();
-        if (dnses.isEmpty()) return Collections.emptyList();
-        final List<String> result = new ArrayList<>(dnses.size());
-        for (final InetAddress dns : dnses) {
-            if (dns != null) {
-                result.add(dns.getHostAddress());
-            }
-        }
-        return result;
     }
 
     /** Returns the TrackingReason or an empty EnumSet if the interface does not exist */

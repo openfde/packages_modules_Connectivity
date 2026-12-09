@@ -240,9 +240,10 @@ public class EthernetManager {
      * Get DNS servers for the given ethernet interface.
      *
      * @param iface name of the interface, e.g. eth0.
-     * @return current resolver DNS server IP addresses when the interface is connected; otherwise
-     * persisted DNS server addresses for the interface. Returns an empty list if no DNS
-     * servers are available.
+     * @return the DNS server IP addresses the DNS resolver is currently using for this
+     * interface's network. Returns an empty list when the interface has no connected network
+     * or the resolver has no DNS servers for it; no persisted or LinkProperties fallback is
+     * applied.
      * @hide
      */
     @SystemApi

@@ -436,32 +436,37 @@ public class EthernetTracker {
         }
         mHandler.post(() -> {
             final int netId = mFactory.getNetId(iface);
+            Log.i(TAG, "setDnsServers, iface: " + iface + ", netId: " + netId
+                    + ", servers: " + servers);
             // Keep LinkProperties in sync so that DnsManager does not overwrite the new
             // servers on its next configuration update for this network.
             mFactory.updateLinkPropertiesDns(iface, servers);
-            mConfigStore.setDnsServers(iface, netId, servers);
+            final boolean pushed = mConfigStore.setDnsServers(iface, netId, servers);
+            Log.i(TAG, "setDnsServers, iface: " + iface + ", netId: " + netId
+                    + ", pushedToResolver: " + pushed);
             broadcastInterfaceStateChange(iface, getInterfaceTrackingReason(iface));
         });
     }
 
     /**
-     * Get the DNS servers in use for the given interface.
+     * Get the DNS servers the DNS resolver is actually using for the given interface.
      *
-     * Returns the DNS servers currently programmed on the interface's network (which are the
-     * ones handed to the DNS resolver), and falls back to the persisted configuration when
-     * the interface has no connected network or no DNS server programmed yet.
+     * There is deliberately no fallback: if the interface has no connected network, or the
+     * resolver has no DNS servers for its network, an empty list is returned. This keeps the
+     * result identical to what dumpsys dnsresolver reports.
      */
     @NonNull
     List<String> getDnsServers(@NonNull final String iface) {
         final AtomicReference<List<String>> serversRef =
                 new AtomicReference<>(Collections.emptyList());
         postAndWaitForRunnable(() -> {
-            // Prefer the servers currently programmed on the network (which are the ones
-            // handed to the DNS resolver by DnsManager), and fall back to the persisted
-            // configuration when the interface has no connected network.
-            final List<String> servers = mFactory.getDnsServers(iface);
-            serversRef.set(servers.isEmpty()
-                    ? mConfigStore.getPersistedDnsServers(iface) : servers);
+            final int netId = mFactory.getNetId(iface);
+            final List<String> servers = netId >= 0
+                    ? mConfigStore.getDnsServersFromResolver(netId)
+                    : Collections.emptyList();
+            Log.i(TAG, "getDnsServers, iface: " + iface + ", netId: " + netId
+                    + ", servers: " + servers);
+            serversRef.set(servers == null ? Collections.emptyList() : servers);
         });
         final List<String> servers = serversRef.get();
         return servers == null ? Collections.emptyList() : servers;
