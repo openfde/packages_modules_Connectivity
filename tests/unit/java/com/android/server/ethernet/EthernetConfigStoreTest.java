@@ -22,6 +22,9 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -36,6 +39,8 @@ import android.net.LinkAddress;
 import android.net.ProxyInfo;
 import android.net.ResolverParamsParcel;
 import android.net.StaticIpConfiguration;
+import android.os.IBinder;
+import android.os.Parcel;
 import android.util.ArrayMap;
 
 import androidx.test.InstrumentationRegistry;
@@ -243,5 +248,28 @@ public class EthernetConfigStoreTest {
         assertEquals(List.of("8.8.8.8", "8.8.4.4"), store.getPersistedDnsServers("eth0"));
         assertNotNull(store.getPersistedDnsServers("eth0"));
         configFile.delete();
+    }
+
+    @Test
+    public void testGetDnsServersFromResolverReadsVariableLengthArrays() throws Exception {
+        final IBinder binder = mock(IBinder.class);
+        doAnswer(invocation -> {
+            final Parcel reply = invocation.getArgument(2);
+            reply.writeNoException();
+            reply.writeStringArray(new String[] {"1.1.1.1", "8.8.8.8"});
+            reply.writeStringArray(new String[] {"example.com"});
+            reply.writeStringArray(new String[0]);
+            reply.writeIntArray(new int[] {1, 2, 3});
+            reply.writeIntArray(new int[] {4, 5});
+            reply.writeIntArray(new int[] {0});
+            return true;
+        }).when(binder).transact(anyInt(), any(Parcel.class), any(Parcel.class), anyInt());
+
+        final IDnsResolver resolver = mock(IDnsResolver.class);
+        doReturn(binder).when(resolver).asBinder();
+
+        final EthernetConfigStore store = new EthernetConfigStore(null, resolver);
+        assertEquals(List.of("1.1.1.1", "8.8.8.8"), store.getDnsServersFromResolver(42));
+        assertTrue(store.getDnsServersFromResolver(-1).isEmpty());
     }
 }

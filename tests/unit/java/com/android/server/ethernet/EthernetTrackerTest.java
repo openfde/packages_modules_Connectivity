@@ -26,6 +26,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doReturn;
@@ -265,25 +266,35 @@ public class EthernetTrackerTest {
     }
 
     @Test
-    public void testGetDnsServersConnectedReturnsLinkPropertiesServers() {
-        doReturn(List.of("1.1.1.1")).when(mFactory).getDnsServers(eq(TEST_IFACE));
+    public void testGetDnsServersConnectedReturnsResolverServers() {
+        doReturn(42).when(mFactory).getNetId(eq(TEST_IFACE));
+        doReturn(List.of("1.1.1.1")).when(mConfigStore).getDnsServersFromResolver(eq(42));
 
         assertThat(tracker.getDnsServers(TEST_IFACE)).containsExactly("1.1.1.1");
         verify(mConfigStore, never()).getPersistedDnsServers(anyString());
     }
 
     @Test
-    public void testGetDnsServersNoNetworkServerFallsBackToPersisted() {
-        doReturn(List.of()).when(mFactory).getDnsServers(eq(TEST_IFACE));
+    public void testGetDnsServersResolverEmptyDoesNotFallback() {
+        doReturn(42).when(mFactory).getNetId(eq(TEST_IFACE));
+        doReturn(List.of()).when(mConfigStore).getDnsServersFromResolver(eq(42));
         doReturn(List.of("9.9.9.9")).when(mConfigStore).getPersistedDnsServers(eq(TEST_IFACE));
 
-        assertThat(tracker.getDnsServers(TEST_IFACE)).containsExactly("9.9.9.9");
+        assertThat(tracker.getDnsServers(TEST_IFACE)).isEmpty();
+    }
+
+    @Test
+    public void testGetDnsServersNoNetworkReturnsEmpty() {
+        doReturn(-1).when(mFactory).getNetId(eq(TEST_IFACE));
+        doReturn(List.of("9.9.9.9")).when(mConfigStore).getPersistedDnsServers(eq(TEST_IFACE));
+
+        assertThat(tracker.getDnsServers(TEST_IFACE)).isEmpty();
+        verify(mConfigStore, never()).getDnsServersFromResolver(anyInt());
     }
 
     @Test
     public void testGetDnsServersUnknownInterfaceReturnsEmpty() {
-        doReturn(List.of()).when(mFactory).getDnsServers(eq("unknown0"));
-        doReturn(List.of()).when(mConfigStore).getPersistedDnsServers(eq("unknown0"));
+        doReturn(-1).when(mFactory).getNetId(eq("unknown0"));
 
         assertThat(tracker.getDnsServers("unknown0")).isEmpty();
     }

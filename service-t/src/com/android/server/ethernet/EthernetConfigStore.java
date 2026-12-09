@@ -34,6 +34,8 @@ import android.net.NetworkCapabilities;
 import android.net.ResolverParamsParcel;
 import android.openfde.Net;
 import android.os.Environment;
+import android.os.IBinder;
+import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.ServiceSpecificException;
 import android.util.ArrayMap;
@@ -68,6 +70,11 @@ public class EthernetConfigStore {
     private static final int DNS_RESOLVER_DEFAULT_SUCCESS_THRESHOLD_PERCENT = 25;
     private static final int DNS_RESOLVER_DEFAULT_MIN_SAMPLES = 8;
     private static final int DNS_RESOLVER_DEFAULT_MAX_SAMPLES = 64;
+    /** IDnsResolver V17 is a frozen AIDL: getResolverInfo is the 4th method. */
+    private static final int TRANSACTION_GET_RESOLVER_INFO =
+            IBinder.FIRST_CALL_TRANSACTION + 3;
+    /** servers, domains, tlsServers, params, stats, waitForPendingReqTimeoutCount. */
+    private static final int RESOLVER_INFO_OUT_ARRAY_COUNT = 6;
 
     private IpConfigStore mStore = new IpConfigStore();
     private final ArrayMap<String, IpConfiguration> mIpConfigurations;
@@ -334,7 +341,11 @@ public class EthernetConfigStore {
         }
 
         // The binder call must not be made while holding mSync.
-        if (netId < 0) return true;
+        if (netId < 0) {
+            Log.w(TAG, "setDnsServers: iface=" + iface
+                    + " has no connected network, DNS only persisted");
+            return true;
+        }
 
         final IDnsResolver resolver = getDnsResolver();
         if (resolver == null) {
@@ -359,10 +370,69 @@ public class EthernetConfigStore {
         try {
             resolver.setResolverConfiguration(parcel);
         } catch (RemoteException | ServiceSpecificException e) {
-            Log.e(TAG, "setDnsServers: error setting DNS configuration", e);
+            Log.e(TAG, "setDnsServers: error setting DNS configuration, netId=" + netId, e);
             return false;
         }
+        Log.i(TAG, "setDnsServers: iface=" + iface + " netId=" + netId
+                + " pushed " + servers + " to resolver");
         return true;
+    }
+
+    /**
+     * Read the DNS servers from the DNS resolver (netd) for the given network.
+     *
+     * This deliberately does a raw binder transaction instead of calling
+     * {@link IDnsResolver#getResolverInfo}, because the generated Java proxy reads the reply
+     * into caller-provided arrays of an exact preallocated length while netd writes a variable
+     * number of entries. {@link Parcel#createStringArray()} allocates the actual size.
+     *
+     * @param netId netId of the network to query, or a negative value if unknown.
+     * @return the DNS server addresses currently used by the resolver, or an empty list when
+     * the network is unknown or the query fails.
+     */
+    @NonNull
+    public List<String> getDnsServersFromResolver(final int netId) {
+        if (netId < 0) return Collections.emptyList();
+        final IDnsResolver resolver = getDnsResolver();
+        if (resolver == null) return Collections.emptyList();
+
+        final Parcel data = Parcel.obtain();
+        final Parcel reply = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(IDnsResolver.Stub.DESCRIPTOR);
+            data.writeInt(netId);
+            // The server resizes each out vector from the length sent here; it then clears and
+            // refills them, so zero is a safe initial size.
+            for (int i = 0; i < RESOLVER_INFO_OUT_ARRAY_COUNT; i++) {
+                data.writeInt(0);
+            }
+            resolver.asBinder().transact(TRANSACTION_GET_RESOLVER_INFO, data, reply, 0);
+            reply.readException();
+
+            final String[] servers = reply.createStringArray();
+            // Consume the remaining out fields so the reply is fully parsed.
+            reply.createStringArray();  // domains
+            reply.createStringArray();  // tlsServers
+            reply.createIntArray();     // params
+            reply.createIntArray();     // stats
+            reply.createIntArray();     // wait_for_pending_req_timeout_count
+
+            final ArrayList<String> result = new ArrayList<>();
+            if (servers != null) {
+                for (final String server : servers) {
+                    if (server != null && !server.isEmpty()) {
+                        result.add(server);
+                    }
+                }
+            }
+            return result;
+        } catch (RemoteException | RuntimeException e) {
+            Log.e(TAG, "getDnsServersFromResolver: failed for netId " + netId, e);
+            return Collections.emptyList();
+        } finally {
+            reply.recycle();
+            data.recycle();
+        }
     }
 
     /**
