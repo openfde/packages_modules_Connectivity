@@ -34,6 +34,7 @@ import android.net.EthernetNetworkSpecifier;
 import android.net.IpConfiguration;
 import android.net.IpConfiguration.IpAssignment;
 import android.net.IpConfiguration.ProxySettings;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkAgentConfig;
@@ -62,6 +63,7 @@ import com.android.server.connectivity.ConnectivityResources;
 import com.android.server.ethernet.EthernetTracker.TrackingReason;
 
 import java.io.FileDescriptor;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -70,7 +72,8 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-
+import android.provider.Settings;
+import java.util.stream.Collectors;
 /**
  * Class that manages NetworkOffers for Ethernet networks.
  *
@@ -246,7 +249,7 @@ public class EthernetNetworkFactory {
         }
 
         if (DBG) {
-            Log.d(TAG, "updateInterfaceLinkState, iface: " + ifaceName + ", up: " + up);
+            Log.d(TAG, "fde_bella updateInterfaceLinkState, iface: " + ifaceName + ", up: " + up);
         }
 
         NetworkInterfaceState iface = mTrackingInterfaces.get(ifaceName);
@@ -278,13 +281,13 @@ public class EthernetNetworkFactory {
      * Update the DNS servers in the current LinkProperties of the given interface and, if a
      * network is connected, notify ConnectivityService so that the DNS configuration it
      * manages via DnsManager stays in sync with servers set through
-     * {@link EthernetConfigStore#setDnsServers}.
+     * {@link EthernetConfigStore#setDnsServers}. Any change is logged for debugging.
      */
     void updateLinkPropertiesDns(@NonNull final String iface,
             @NonNull final List<InetAddress> servers) {
         final NetworkInterfaceState state = mTrackingInterfaces.get(iface);
         if (state == null) return;
-        state.mLinkProperties.setDnsServers(servers);
+        state.updateLinkPropertiesDns(servers);
         if (state.mNetworkAgent != null) {
             state.mNetworkAgent.sendLinkPropertiesImpl(state.mLinkProperties);
         }
@@ -364,6 +367,11 @@ public class EthernetNetworkFactory {
         private boolean mLinkUp;
         private int mLegacyType;
         private LinkProperties mLinkProperties = new LinkProperties();
+
+        // Last known IPv4 address configuration, used to detect and log IPv4 address changes.
+        private List<LinkAddress> mLastIpv4Addresses = Collections.emptyList();
+        // Last known DNS server configuration, used to detect and log DNS server changes.
+        private List<InetAddress> mLastDnsServers = Collections.emptyList();
 
         private volatile @Nullable IpClientManager mIpClient;
         private NetworkCapabilities mCapabilities;
@@ -723,6 +731,8 @@ public class EthernetNetworkFactory {
         }
 
         private void handleOnProvisioningSuccess(@NonNull final LinkProperties linkProperties) {
+            // Log the IPv4 address and DNS servers delivered by IP provisioning.
+            monitorLinkPropertiesChanges(linkProperties);
             mLinkProperties = linkProperties;
 
             final NetworkAgentConfig networkAgentConfig;
@@ -761,14 +771,62 @@ public class EthernetNetworkFactory {
         }
 
         private void handleOnLinkPropertiesChange(LinkProperties linkProperties) {
+            monitorLinkPropertiesChanges(linkProperties);
             mLinkProperties = linkProperties;
             if (mNetworkAgent != null) {
                 mNetworkAgent.sendLinkPropertiesImpl(linkProperties);
             }
         }
 
+        /**
+         * Extracts the IPv4 addresses and DNS servers from the given {@link LinkProperties} and,
+         * whenever either of them differs from the last known configuration, logs a debug message
+         * showing the old and the new values.
+         */
+        private void monitorLinkPropertiesChanges(@NonNull final LinkProperties linkProperties) {
+            final String iface = mPort.getInterfaceName();
+            Log.i(TAG, iface + ":fde_bella  monitorLinkPropertiesChanges: " + iface);
+            final List<LinkAddress> ipv4Addresses = new ArrayList<>();
+            for (final LinkAddress address : linkProperties.getLinkAddresses()) {
+                if (address.getAddress() instanceof Inet4Address) {
+                    ipv4Addresses.add(address);
+                }
+            }
+            final List<InetAddress> dnsServers = linkProperties.getDnsServers();
+
+            if (!mLastIpv4Addresses.equals(ipv4Addresses)) {
+                Log.i(TAG, iface + ":fde_bella IPv4 address changed: " + mLastIpv4Addresses
+                        + " -> " + ipv4Addresses);
+                mLastIpv4Addresses = ipv4Addresses;
+                String ipv4String = ipv4Addresses.stream()
+                    .map(LinkAddress::toString)
+                    .collect(Collectors.joining(","));
+            }
+            if (!mLastDnsServers.equals(dnsServers)) {
+                Log.i(TAG, iface + ":fde_bella  DNS servers changed: " + mLastDnsServers
+                        + " -> " + dnsServers);
+                mLastDnsServers = dnsServers;
+                String dnsString = dnsServers.stream().map(InetAddress::getHostAddress).collect(Collectors.joining(","));
+                Settings.System.putString(mContext.getContentResolver(),"DnsAddress",dnsString+"_"+System.currentTimeMillis());
+            }
+        }
+
+        /**
+         * Applies a new DNS server list directly to this interface's {@link LinkProperties}
+         * (e.g. set through {@code EthernetConfigStore#setDnsServers}) and logs a debug message
+         * whenever the servers differ from the previous configuration.
+         */
+        void updateLinkPropertiesDns(@NonNull final List<InetAddress> servers) {
+            if (!mLastDnsServers.equals(servers)) {
+                Log.i(TAG, mPort.getInterfaceName() + ":fde_bella DNS servers changed: "
+                        + mLastDnsServers + " -> " + servers);
+                mLastDnsServers = new ArrayList<>(servers);
+            }
+            mLinkProperties.setDnsServers(servers);
+        }
+
         private void handleOnReachabilityLost(String logMsg) {
-            Log.i(TAG, "handleOnReachabilityLost " + logMsg);
+            Log.i(TAG, "fde_bella handleOnReachabilityLost " + logMsg);
             if (mIpConfig.getIpAssignment() == IpAssignment.STATIC) {
                 // Ignore NUD failures for static IP configurations, where restarting the IpClient
                 // will not fix connectivity.
@@ -826,6 +884,10 @@ public class EthernetNetworkFactory {
             mMode = Mode.NONE;
 
             mLinkProperties.clear();
+            // Reset monitored values so that a fresh provisioning is logged even when the
+            // IPv4 address / DNS servers end up being identical to the previous session.
+            mLastIpv4Addresses = Collections.emptyList();
+            mLastDnsServers = Collections.emptyList();
         }
 
         /** Registers a local network offer iff this interface is an NCM interface. */
