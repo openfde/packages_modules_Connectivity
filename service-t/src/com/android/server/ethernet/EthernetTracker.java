@@ -70,7 +70,9 @@ import com.android.net.module.util.ip.NetlinkMonitor;
 import com.android.net.module.util.netlink.NetlinkConstants;
 import com.android.net.module.util.netlink.NetlinkMessage;
 import com.android.net.module.util.netlink.NetlinkUtils;
+import com.android.net.module.util.netlink.RtNetlinkAddressMessage;
 import com.android.net.module.util.netlink.RtNetlinkLinkMessage;
+import com.android.net.module.util.netlink.StructIfaddrMsg;
 import com.android.net.module.util.netlink.StructIfinfoMsg;
 import com.android.net.module.util.netlink.StructNlMsgHdr;
 import com.android.server.connectivity.ConnectivityResources;
@@ -171,6 +173,24 @@ public class EthernetTracker {
     private final EthernetNetlinkMonitor mNetlinkMonitor;
     private final Dependencies mDeps;
 
+    private static class PendingInterface {
+        final EthernetPort port;
+        final EnumSet<TrackingReason> trackingReason;
+        boolean linkUp;
+        boolean retryScheduled;
+        int retryCount;
+        PendingInterface(EthernetPort port, EnumSet<TrackingReason> trackingReason,
+                boolean linkUp) {
+            this.port = port;
+            this.trackingReason = trackingReason;
+            this.linkUp = linkUp;
+        }
+    }
+    private final ConcurrentHashMap<String, PendingInterface> mPendingInterfaces =
+            new ConcurrentHashMap<>();
+    private static final int MAX_IP_READY_RETRIES = 20;
+    private static final int IP_READY_RETRY_INTERVAL_MS = 500;
+
     private final RemoteCallbackList<EthernetListener> mListeners = new RemoteCallbackList<>();
     private final TetheredInterfaceRequestList mTetheredInterfaceRequests =
             new TetheredInterfaceRequestList();
@@ -225,7 +245,8 @@ public class EthernetTracker {
     private class EthernetNetlinkMonitor extends NetlinkMonitor {
         EthernetNetlinkMonitor(Handler handler) {
             super(handler, sLog, EthernetNetlinkMonitor.class.getSimpleName(),
-                    OsConstants.NETLINK_ROUTE, NetlinkConstants.RTMGRP_LINK);
+                    OsConstants.NETLINK_ROUTE, NetlinkConstants.RTMGRP_LINK |
+                    NetlinkConstants.RTMGRP_IPV4_IFADDR);
         }
 
         /** Request RTM_GETLINK dump. Resulting callbacks are handled by #processNetlinkMessage. */
@@ -259,27 +280,30 @@ public class EthernetTracker {
         }
 
         private void onNewLink(EthernetPort port, boolean linkUp) {
-            if (!isInterfaceTracked(port)) {
-                final String ifname = port.getInterfaceName();
-                final EnumSet<TrackingReason> trackingReason = inferTrackingReason(ifname);
-                if (trackingReason.isEmpty()) return;
+            Log.i(TAG, "interfaceLinkStateChanged: " + port + ", up: " + linkUp);
+            if (isInterfaceTracked(port)) {
+                updateInterfaceState(port, linkUp);
+                return;
+            }
+            final String ifname = port.getInterfaceName();
+            final EnumSet<TrackingReason> trackingReason = inferTrackingReason(ifname);
+            if (trackingReason.isEmpty()) return;
 
-                Log.i(TAG, "onInterfaceAdded: " + port + " for reason: " + trackingReason);
+            PendingInterface pending = mPendingInterfaces.get(ifname);
+            if (pending == null) {
+                Log.i(TAG, "PendingInterface: " + port + " for reason: " + trackingReason);
                 //like usb wifi/ethernet,interface name maybe rename, such "eth0"->"enx112233445566",
                 //"wlan0"->"wlx112233445566", when hotplug;case we no chance to addInterface for rename's
-                if (linkUp && (net.ipConfiged(ifname) == 1)) {
-                    updateConfigStore(ifname);
-                    trackInterface(port, trackingReason);
-                } else if (linkUp && (net.ipConfiged(ifname) == 0)) {
-                    Log.i(TAG, "linkUp but not ipConfiged!!");
-                    return;
-                }
+                pending = new PendingInterface(port, trackingReason, linkUp);
+                mPendingInterfaces.put(ifname, pending);
+            } else {
+                pending.linkUp = linkUp;
             }
-            Log.i(TAG, "interfaceLinkStateChanged: " + port + ", up: " + linkUp);
-            updateInterfaceState(port, linkUp);
+            evaluatePendingInterface(ifname);
         }
 
         private void onDelLink(EthernetPort port) {
+            mPendingInterfaces.remove(port.getInterfaceName());
             if (!isInterfaceTracked(port)) return;
             Log.i(TAG, "onInterfaceRemoved: " + port);
             stopTrackingInterface(port);
@@ -330,9 +354,32 @@ public class EthernetTracker {
         protected void processNetlinkMessage(NetlinkMessage nlMsg, long whenMs) {
             if (nlMsg instanceof RtNetlinkLinkMessage) {
                 processRtNetlinkLinkMessage((RtNetlinkLinkMessage) nlMsg);
+            } else if (nlMsg instanceof RtNetlinkAddressMessage) {
+                processRtNetlinkAddressMessage((RtNetlinkAddressMessage) nlMsg);
             } else {
                 Log.e(TAG, "Unknown netlink message: " + nlMsg);
             }
+        }
+
+        private void processRtNetlinkAddressMessage(RtNetlinkAddressMessage msg) {
+            if (msg.getHeader().nlmsg_type != NetlinkConstants.RTM_NEWADDR) return;
+            final StructIfaddrMsg ifaddrMsg = msg.getIfaddrHeader();
+            if (ifaddrMsg == null || msg.getIpAddress() == null) return;
+            final LinkAddress la = new LinkAddress(msg.getIpAddress(), ifaddrMsg.prefixLen,
+                    msg.getFlags(), ifaddrMsg.scope);
+            if (!la.isPreferred() || msg.getIpAddress().isLinkLocalAddress()) return;
+
+            final String ifname;
+            try {
+                ifname = Os.if_indextoname(ifaddrMsg.index);
+            } catch (Exception e) {
+                Log.e(TAG, "RTM_NEWADDR if_indextoname(" + ifaddrMsg.index + ") failed", e);
+                return;
+            }
+            if (!isValidEthernetInterface(ifname) || !mPendingInterfaces.containsKey(ifname)) {
+                return;
+            }
+            evaluatePendingInterface(ifname);
         }
     }
 
@@ -903,6 +950,41 @@ public class EthernetTracker {
         }
         mTetheredInterfaceRequests.finishBroadcast();
         mTetheredInterfaceWasAvailable = available;
+    }
+
+    private void evaluatePendingInterface(String ifname) {
+        ensureRunningOnEthernetServiceThread();
+        final PendingInterface pending = mPendingInterfaces.get(ifname);
+        if (pending == null) return;
+        if (!pending.linkUp) {
+            Log.i(TAG, "evaluatePending: " + ifname + " link still down");
+            return;
+        }
+        final int ipConfiged = net.ipConfiged(ifname);
+        if (ipConfiged == 1) {
+            Log.i(TAG, "evaluatePending: " + ifname + " tracked");
+            updateConfigStore(ifname);
+            trackInterface(pending.port, pending.trackingReason);
+            mPendingInterfaces.remove(ifname);
+        } else {
+            Log.i(TAG, "evaluatePending: " + ifname + ", retry " + pending.retryCount);
+            scheduleIpReadyRetry(ifname, pending);
+        }
+    }
+
+    private void scheduleIpReadyRetry(String ifname, PendingInterface pending) {
+        if (pending.retryScheduled) return;
+        if (pending.retryCount >= MAX_IP_READY_RETRIES) {
+            Log.e(TAG, "give up tracking " + ifname + " after " + pending.retryCount + " retries");
+            mPendingInterfaces.remove(ifname);
+            return;
+        }
+        pending.retryScheduled = true;
+        pending.retryCount++;
+        mHandler.postDelayed(() -> {
+            pending.retryScheduled = false;
+            evaluatePendingInterface(ifname);
+        }, IP_READY_RETRY_INTERVAL_MS);
     }
 
     private void trackInterface(EthernetPort port, EnumSet<TrackingReason> trackingReason) {
